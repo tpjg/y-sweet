@@ -7,12 +7,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use yrs::{
     block::ClientID,
-    encoding::write::Write,
+    encoding::{read::Read, write::Write},
     updates::{
-        decoder::Decode,
+        decoder::{Decode, DecoderV1},
         encoder::{Encode, Encoder, EncoderV1},
     },
-    ReadTxn, Subscription, Transact, Update,
+    DeleteSet, ReadTxn, Subscription, Transact, Update,
 };
 
 // TODO: this is an implementation detail and should not be exposed.
@@ -194,6 +194,11 @@ impl DocConnection {
                     if can_write {
                         let mut awareness = a.write().unwrap();
                         protocol.handle_sync_step2(&mut awareness, Update::decode_v1(&update)?)
+                    } else if adds_nothing(&a.read().unwrap(), &update)? {
+                        // Every client answers the server's sync step 1 on
+                        // connect, read-only or not. A reply with nothing the
+                        // document lacks writes nothing, so it is not refused.
+                        Ok(None)
                     } else {
                         Err(sync::Error::PermissionDenied {
                             reason: "Token does not have write access".to_string(),
@@ -227,7 +232,11 @@ impl DocConnection {
                     tracing::warn!("Received awareness update with more than one client");
                 }
                 let mut awareness = a.write().unwrap();
-                protocol.handle_awareness_update_from(&mut awareness, update, Some(self.connection_id))
+                protocol.handle_awareness_update_from(
+                    &mut awareness,
+                    update,
+                    Some(self.connection_id),
+                )
             }
             Message::Custom(SYNC_STATUS_MESSAGE, data) => {
                 // Respond to the client with the same payload it sent.
@@ -239,6 +248,31 @@ impl DocConnection {
             }
         }
     }
+}
+
+/// Whether applying `update` would leave the document unchanged: it carries no
+/// block beyond the document's state vector and no deletion the document lacks.
+///
+/// A client's sync step 2 always carries its whole delete set, so a client that
+/// holds nothing new still sends a non-empty update once the document has any
+/// deletion.
+fn adds_nothing(awareness: &Awareness, update: &[u8]) -> Result<bool, sync::Error> {
+    let snapshot = awareness.doc().transact().snapshot();
+    // The blocks the document lacks, then the update's delete set.
+    let diff = yrs::diff_updates_v1(update, &snapshot.state_map.encode_v1())?;
+    let mut decoder = DecoderV1::from(diff.as_slice());
+    let clients_with_new_blocks: u32 = decoder.read_var()?;
+    if clients_with_new_blocks > 0 {
+        return Ok(false);
+    }
+    let deletions = DeleteSet::decode(&mut decoder)?;
+
+    let mut known = snapshot.delete_set;
+    known.squash();
+    let mut merged = known.clone();
+    merged.merge(deletions);
+    merged.squash();
+    Ok(merged == known)
 }
 
 impl Drop for DocConnection {
@@ -260,15 +294,22 @@ mod test {
     use crate::sync::MSG_AWARENESS;
     use std::collections::HashMap;
     use std::sync::Mutex;
-    use yrs::Doc;
+    use yrs::{Doc, Map, StateVector};
 
     type Frames = Arc<Mutex<Vec<Vec<u8>>>>;
 
     fn new_conn(awareness: &Arc<RwLock<Awareness>>) -> (DocConnection, Frames) {
+        new_conn_with(awareness, Authorization::Full)
+    }
+
+    fn new_conn_with(
+        awareness: &Arc<RwLock<Awareness>>,
+        authorization: Authorization,
+    ) -> (DocConnection, Frames) {
         let frames: Frames = Arc::default();
         let conn = {
             let frames = frames.clone();
-            DocConnection::new(awareness.clone(), Authorization::Full, move |bytes: &[u8]| {
+            DocConnection::new(awareness.clone(), authorization, move |bytes: &[u8]| {
                 frames.lock().unwrap().push(bytes.to_vec());
             })
         };
@@ -304,7 +345,11 @@ mod test {
             "sender must not receive its own awareness update"
         );
         let frames_b = frames_b.lock().unwrap();
-        assert_eq!(frames_b.len(), 1, "other connections must receive the update");
+        assert_eq!(
+            frames_b.len(),
+            1,
+            "other connections must receive the update"
+        );
         assert_eq!(frames_b[0][0], MSG_AWARENESS);
     }
 
@@ -327,5 +372,94 @@ mod test {
         let frames_a = frames_a.lock().unwrap();
         assert_eq!(frames_a.len(), 1);
         assert_eq!(frames_a[0][0], MSG_AWARENESS);
+    }
+
+    /// A document with deletions: a key overwritten and a key removed.
+    fn doc_with_deletions() -> Doc {
+        let doc = Doc::new();
+        let items = doc.get_or_insert_map("items");
+        let mut txn = doc.transact_mut();
+        items.insert(&mut txn, "a", "first");
+        items.insert(&mut txn, "a", "second");
+        items.insert(&mut txn, "b", "gone");
+        items.remove(&mut txn, "b");
+        drop(txn);
+        doc
+    }
+
+    /// A client holding everything in `server`.
+    fn synced_client(server: &Doc) -> Doc {
+        let update = server
+            .transact()
+            .encode_state_as_update_v1(&StateVector::default());
+        let client = Doc::new();
+        client
+            .transact_mut()
+            .apply_update(Update::decode_v1(&update).unwrap());
+        client
+    }
+
+    /// The client's answer to the server's sync step 1: what it has that the
+    /// server lacks, plus its whole delete set.
+    fn sync_step_2(client: &Doc, server: &Doc) -> Vec<u8> {
+        let server_sv = server.transact().state_vector();
+        client.transact().encode_state_as_update_v1(&server_sv)
+    }
+
+    fn read_only_reply(server: Doc, reply: Vec<u8>) -> Result<Option<Message>, sync::Error> {
+        let awareness = Arc::new(RwLock::new(Awareness::new(server)));
+        let (conn, _frames) = new_conn_with(&awareness, Authorization::ReadOnly);
+        conn.handle_msg(
+            &DefaultProtocol,
+            Message::Sync(SyncMessage::SyncStep2(reply)),
+        )
+    }
+
+    fn assert_refused(result: Result<Option<Message>, sync::Error>) {
+        assert!(
+            matches!(result, Err(sync::Error::PermissionDenied { .. })),
+            "expected PermissionDenied, got {result:?}"
+        );
+    }
+
+    #[test]
+    fn read_only_sync_step_2_from_a_synced_client_is_accepted() {
+        let server = doc_with_deletions();
+        let reply = sync_step_2(&synced_client(&server), &server);
+        assert!(reply.len() > 2, "the reply carries the client's delete set");
+
+        assert!(read_only_reply(server, reply).unwrap().is_none());
+    }
+
+    #[test]
+    fn read_only_empty_sync_step_2_is_accepted() {
+        let server = Doc::new();
+        let reply = sync_step_2(&Doc::new(), &server);
+
+        assert!(read_only_reply(server, reply).unwrap().is_none());
+    }
+
+    #[test]
+    fn read_only_sync_step_2_with_a_new_block_is_refused() {
+        let server = doc_with_deletions();
+        let client = synced_client(&server);
+        client
+            .get_or_insert_map("items")
+            .insert(&mut client.transact_mut(), "c", "new");
+        let reply = sync_step_2(&client, &server);
+
+        assert_refused(read_only_reply(server, reply));
+    }
+
+    #[test]
+    fn read_only_sync_step_2_with_a_new_deletion_is_refused() {
+        let server = doc_with_deletions();
+        let client = synced_client(&server);
+        client
+            .get_or_insert_map("items")
+            .remove(&mut client.transact_mut(), "a");
+        let reply = sync_step_2(&client, &server);
+
+        assert_refused(read_only_reply(server, reply));
     }
 }
